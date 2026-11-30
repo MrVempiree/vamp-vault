@@ -2,11 +2,19 @@
 // Pure crypto logic (works in browsers and Node >= 20 via WebCrypto).
 // UI wiring at the bottom is guarded so this module is importable in tests.
 
-const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_ITERATIONS = 310000;
+const LEGACY_PBKDF2_ITERATIONS = 100000;
+const MIN_ITERATIONS = 100000;
+const MAX_ITERATIONS = 2000000;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const VAULT_APP = "vamp-vault";
 const VAULT_VERSION = 1;
+// Payload versions: v1 = the original format (100k iterations, no AAD);
+// v2 = current format (310k iterations, AAD binding salt/iv/iterations).
+// v1 payloads still decrypt; new notes are always sealed as v2.
+const PAYLOAD_VERSION = 2;
+const LEGACY_PAYLOAD_VERSION = 1;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -33,9 +41,17 @@ export function base64ToBytes(base64) {
   if (typeof base64 !== "string") {
     throw new TypeError("base64 input must be a string");
   }
-  const binary = atob(base64);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0) {
+    throw new TypeError("base64 input is malformed");
+  }
+  let binary;
+  try {
+    binary = atob(base64);
+  } catch {
+    throw new TypeError("base64 input is malformed");
+  }
   const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
+  for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
@@ -51,9 +67,12 @@ function normalizeSalt(salt) {
   throw new TypeError("salt must be a Uint8Array, ArrayBuffer, or base64 string");
 }
 
-export async function deriveKey(passphrase, salt) {
+export async function deriveKey(passphrase, salt, iterations = PBKDF2_ITERATIONS) {
   if (typeof passphrase !== "string" || passphrase.length === 0) {
     throw new TypeError("passphrase must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(iterations) || iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+    throw new TypeError(`PBKDF2 iterations must be an integer between ${MIN_ITERATIONS} and ${MAX_ITERATIONS}`);
   }
   const subtle = getSubtle();
   const baseKey = await subtle.importKey(
@@ -67,7 +86,7 @@ export async function deriveKey(passphrase, salt) {
     {
       name: "PBKDF2",
       salt: normalizeSalt(salt),
-      iterations: PBKDF2_ITERATIONS,
+      iterations,
       hash: "SHA-256",
     },
     baseKey,
@@ -75,6 +94,62 @@ export async function deriveKey(passphrase, salt) {
     false,
     ["encrypt", "decrypt"],
   );
+}
+
+function additionalData(payload) {
+  return encoder.encode(
+    `vamp-vault:v${payload.version}:PBKDF2-SHA256:${payload.iterations}:${payload.salt}:${payload.iv}`,
+  );
+}
+
+/**
+ * Validate an encryptNote payload (v1 legacy or v2 current) and return a
+ * normalized copy. Rejects unknown versions/algorithms, out-of-range
+ * iteration counts, and malformed or wrong-length salt/IV/ciphertext.
+ */
+export function validatePayload(data) {
+  const payload = typeof data === "string" ? JSON.parse(data) : data;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new TypeError("payload must be an object");
+  }
+  if (payload.version !== PAYLOAD_VERSION && payload.version !== LEGACY_PAYLOAD_VERSION) {
+    throw new TypeError(`unsupported vamp-vault payload version: ${payload.version}`);
+  }
+  if (payload.algorithm !== "AES-GCM") {
+    throw new TypeError(`unsupported algorithm: ${payload.algorithm}`);
+  }
+  if (payload.kdf !== "PBKDF2-SHA256") {
+    throw new TypeError(`unsupported key derivation function: ${payload.kdf}`);
+  }
+  if (!Number.isSafeInteger(payload.iterations)) {
+    throw new TypeError("PBKDF2 iterations must be an integer");
+  }
+  // Each version pins its iteration count, so a weak-KDF payload (e.g.
+  // iterations: 1) can never be smuggled in.
+  const expected = payload.version === PAYLOAD_VERSION ? PBKDF2_ITERATIONS : LEGACY_PBKDF2_ITERATIONS;
+  if (payload.iterations !== expected) {
+    throw new TypeError(
+      `PBKDF2 iterations must be ${expected} for payload version ${payload.version}`,
+    );
+  }
+  if (typeof payload.salt !== "string" || typeof payload.iv !== "string" || typeof payload.ciphertext !== "string") {
+    throw new TypeError("payload must include salt, iv, and ciphertext strings");
+  }
+  const salt = base64ToBytes(payload.salt);
+  const iv = base64ToBytes(payload.iv);
+  const ciphertext = base64ToBytes(payload.ciphertext);
+  if (salt.length !== SALT_BYTES) throw new TypeError(`payload salt must be ${SALT_BYTES} bytes`);
+  if (iv.length !== IV_BYTES) throw new TypeError(`payload IV must be ${IV_BYTES} bytes`);
+  if (ciphertext.length < 16) throw new TypeError("payload ciphertext is too short");
+  return {
+    version: payload.version,
+    algorithm: "AES-GCM",
+    kdf: "PBKDF2-SHA256",
+    iterations: payload.iterations,
+    salt: payload.salt,
+    iv: payload.iv,
+    ciphertext: payload.ciphertext,
+  };
 }
 
 export async function encryptNote(plaintext, passphrase) {
@@ -85,38 +160,38 @@ export async function encryptNote(plaintext, passphrase) {
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const key = await deriveKey(passphrase, salt);
-  const ciphertext = await subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    encoder.encode(plaintext),
-  );
-  return {
-    version: VAULT_VERSION,
+  const payloadWithoutCiphertext = {
+    version: PAYLOAD_VERSION,
     algorithm: "AES-GCM",
     kdf: "PBKDF2-SHA256",
     iterations: PBKDF2_ITERATIONS,
     salt: bytesToBase64(salt),
     iv: bytesToBase64(iv),
+  };
+  const ciphertext = await subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: additionalData(payloadWithoutCiphertext) },
+    key,
+    encoder.encode(plaintext),
+  );
+  return {
+    ...payloadWithoutCiphertext,
     ciphertext: bytesToBase64(new Uint8Array(ciphertext)),
   };
 }
 
 export async function decryptNote(payload, passphrase) {
-  const data = typeof payload === "string" ? JSON.parse(payload) : payload;
-  if (
-    !data ||
-    typeof data.salt !== "string" ||
-    typeof data.iv !== "string" ||
-    typeof data.ciphertext !== "string"
-  ) {
-    throw new TypeError("payload must include salt, iv, and ciphertext strings");
-  }
+  const data = validatePayload(payload);
   const subtle = getSubtle();
-  const key = await deriveKey(passphrase, base64ToBytes(data.salt));
+  const key = await deriveKey(passphrase, base64ToBytes(data.salt), data.iterations);
   let plaintext;
   try {
     plaintext = await subtle.decrypt(
-      { name: "AES-GCM", iv: base64ToBytes(data.iv) },
+      {
+        name: "AES-GCM",
+        iv: base64ToBytes(data.iv),
+        // v1 payloads were sealed without AAD; v2 payloads bind the AAD.
+        ...(data.version === PAYLOAD_VERSION ? { additionalData: additionalData(data) } : {}),
+      },
       key,
       base64ToBytes(data.ciphertext),
     );
@@ -145,22 +220,58 @@ function notePayload(note) {
   return null;
 }
 
+/**
+ * Normalize one stored entry to the current shape: { id, createdAt, payload }.
+ * Titles are NEVER stored in plaintext — the title lives inside the encrypted
+ * payload only (see the migration note in README/CHANGELOG). A legacy entry
+ * that still carries a plaintext `title` has it dropped here; the encrypted
+ * copy of the title inside the payload is unaffected.
+ */
+export function normalizeEntry(note) {
+  const payload = notePayload(note);
+  if (!payload) {
+    throw new TypeError("every vault note must be an encrypted payload");
+  }
+  const validPayload = validatePayload(payload);
+  if (isEncryptedNote(note)) return validPayload; // bare payload, kept as-is
+  const entry = { payload: validPayload };
+  if (typeof note.id === "string" && note.id.length > 0) entry.id = note.id;
+  if (typeof note.createdAt === "string" && note.createdAt.length > 0) entry.createdAt = note.createdAt;
+  return entry;
+}
+
+/**
+ * Migrate stored entries to the current shape, dropping any plaintext
+ * `title` fields left over from pre-v2 vaults. Returns
+ * { entries, migrated } where `migrated` counts entries that lost a
+ * plaintext title. No passphrase is needed: the title also exists inside
+ * the encrypted payload, so dropping the plaintext copy loses nothing.
+ */
+export function migrateLegacyEntries(notes) {
+  const list = Array.isArray(notes) ? notes : notes?.notes;
+  if (!Array.isArray(list)) {
+    throw new TypeError("migrateLegacyEntries expects an array of notes or a vault object");
+  }
+  let migrated = 0;
+  const entries = list.map((note) => {
+    if (note && typeof note === "object" && typeof note.title === "string") migrated += 1;
+    return normalizeEntry(note);
+  });
+  return { entries, migrated };
+}
+
 export function serializeVault(notes) {
   const list = Array.isArray(notes) ? notes : notes?.notes;
   if (!Array.isArray(list)) {
     throw new TypeError("serializeVault expects an array of notes or a vault object");
   }
-  for (const note of list) {
-    if (!notePayload(note)) {
-      throw new TypeError("every vault note must be an encrypted payload");
-    }
-  }
+  const normalized = list.map((note) => normalizeEntry(note));
   return JSON.stringify(
     {
       app: VAULT_APP,
       version: VAULT_VERSION,
       exportedAt: new Date().toISOString(),
-      notes: list,
+      notes: normalized,
     },
     null,
     2,
@@ -172,15 +283,12 @@ export function deserializeVault(data) {
   if (!vault || typeof vault !== "object" || !Array.isArray(vault.notes)) {
     throw new TypeError("vault data must be an object with a notes array");
   }
-  for (const note of vault.notes) {
-    if (!notePayload(note)) {
-      throw new TypeError("every vault note must be an encrypted payload");
-    }
-  }
+  // Legacy entries are normalized on the way in (plaintext titles dropped).
+  const { entries } = migrateLegacyEntries(vault.notes);
   return {
     app: VAULT_APP,
     version: VAULT_VERSION,
-    notes: vault.notes,
+    notes: entries,
   };
 }
 
@@ -207,7 +315,16 @@ if (typeof document !== "undefined") {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return [];
-      return deserializeVault(raw).notes;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.notes)) return [];
+      // Migration: pre-v2 vaults stored note titles in plaintext next to the
+      // encrypted payload. The title also lives inside the encrypted payload,
+      // so dropping the plaintext copy loses nothing — see CHANGELOG.md.
+      const { entries: migratedEntries, migrated } = migrateLegacyEntries(parsed.notes);
+      if (migrated > 0) {
+        localStorage.setItem(STORAGE_KEY, serializeVault(migratedEntries));
+      }
+      return migratedEntries;
     } catch {
       return [];
     }
@@ -236,7 +353,9 @@ if (typeof document !== "undefined") {
       item.className = "note-card";
 
       const heading = document.createElement("h3");
-      heading.textContent = entry.title ?? `Sealed note ${index + 1}`;
+      // Titles are encrypted: the list shows only a generic label until the
+      // note is decrypted with the passphrase.
+      heading.textContent = `Sealed note ${index + 1}`;
 
       const meta = document.createElement("p");
       meta.className = "meta";
@@ -305,7 +424,6 @@ if (typeof document !== "undefined") {
       );
       entries.unshift({
         id: globalThis.crypto.randomUUID(),
-        title: title || "Untitled note",
         createdAt: new Date().toISOString(),
         payload,
       });

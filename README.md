@@ -7,11 +7,17 @@ A client-side encrypted notes vault — seal notes with a passphrase using WebCr
 ## Features
 
 - Encrypt and decrypt notes entirely in the browser; plaintext never leaves your device
-- PBKDF2-SHA256 key derivation (100,000 iterations) feeding AES-GCM-256
+- PBKDF2-SHA256 key derivation (310,000 iterations) feeding AES-GCM-256, with the payload parameters bound by AAD
 - Random salt and IV per note, so identical notes produce different ciphertext
+- Note titles are encrypted too — they live only inside the encrypted payload, never in plaintext next to it
 - Export the whole vault as encrypted JSON and import it on another device
-- Sealed notes persist locally in `localStorage` (ciphertext only)
+- Sealed notes persist locally in `localStorage` (ciphertext only — the only plaintext stored per entry is its id and sealed timestamp)
 - Wrong passphrases and tampered ciphertext fail authentication cleanly
+- Strict payload validation on decrypt: unknown versions/algorithms and weak-KDF payloads (e.g. `iterations: 1`) are refused
+
+## Migration note (2026-11-30)
+
+Vaults created before this change stored note titles in plaintext next to the encrypted payload, even though the README said storage was "ciphertext only". That is fixed: on load, plaintext `title` fields are dropped automatically and the vault is re-saved without them — no passphrase needed, because the title also exists inside the encrypted payload. Old v1 payloads (100,000 PBKDF2 iterations, no AAD) still decrypt. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Usage
 
@@ -43,7 +49,7 @@ const vault = deserializeVault(backup);     // { app, version, notes }
 node --test
 ```
 
-Tests cover the encrypt/decrypt round-trip, wrong-passphrase and tamper failures, per-note randomness, and vault serialization. Requires Node 20 or newer (for WebCrypto).
+Tests (17) cover the encrypt/decrypt round-trip, wrong-passphrase and tamper failures, per-note randomness, vault serialization, a test proving note titles are not recoverable from stored JSON without the passphrase, legacy migration (plaintext titles dropped, notes still decrypt), v1 backward compatibility, v2 AAD binding, and payload-validation rejection cases. Requires Node 20 or newer (for WebCrypto).
 
 ## License
 

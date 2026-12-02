@@ -152,6 +152,66 @@ export function validatePayload(data) {
   };
 }
 
+/**
+ * A stable, non-secret identifier for a sealed note, derived from its
+ * ciphertext only: the first 12 base64 characters of the ciphertext plus
+ * its length in bytes. It reveals nothing about the plaintext — the
+ * ciphertext is already visible to anyone holding the vault file, and a
+ * random salt/IV makes every note's prefix effectively unique — but it
+ * lets the note list tell sealed notes apart without decrypting them.
+ * (Titles live inside the encrypted payload, so the list cannot show
+ * them; before this, every note looked identical: "Sealed note N".)
+ */
+export function ciphertextFingerprint(payload) {
+  const data = validatePayload(notePayload(payload) ?? payload);
+  return {
+    prefix: data.ciphertext.slice(0, 12),
+    bytes: base64ToBytes(data.ciphertext).length,
+  };
+}
+
+/**
+ * Re-encrypt every entry under a new passphrase. Each note is decrypted
+ * with the old passphrase (v1 and v2 payloads both decrypt) and sealed
+ * again as v2 with the new one; id and createdAt are preserved and the
+ * order is unchanged, so existing vaults keep working — a v1 note is
+ * silently upgraded to v2 in the process. All notes are decrypted first:
+ * if any one fails with the old passphrase, nothing is re-encrypted and
+ * the original entries are left untouched.
+ */
+export async function changePassphrase(entries, oldPassphrase, newPassphrase) {
+  if (!Array.isArray(entries)) {
+    throw new TypeError("entries must be an array");
+  }
+  if (typeof oldPassphrase !== "string" || oldPassphrase.length === 0) {
+    throw new TypeError("current passphrase is required");
+  }
+  if (typeof newPassphrase !== "string" || newPassphrase.length === 0) {
+    throw new TypeError("new passphrase is required");
+  }
+  if (oldPassphrase === newPassphrase) {
+    throw new Error("new passphrase must differ from the current one");
+  }
+  const decrypted = [];
+  for (const entry of entries) {
+    const normalized = normalizeEntry(entry);
+    const payload = notePayload(normalized);
+    decrypted.push({
+      id: normalized.id,
+      createdAt: normalized.createdAt,
+      plaintext: await decryptNote(payload, oldPassphrase),
+    });
+  }
+  const reencrypted = [];
+  for (const { id, createdAt, plaintext } of decrypted) {
+    const next = { payload: await encryptNote(plaintext, newPassphrase) };
+    if (typeof id === "string" && id.length > 0) next.id = id;
+    if (typeof createdAt === "string" && createdAt.length > 0) next.createdAt = createdAt;
+    reencrypted.push(next);
+  }
+  return reencrypted;
+}
+
 export async function encryptNote(plaintext, passphrase) {
   if (typeof plaintext !== "string") {
     throw new TypeError("plaintext must be a string");
@@ -307,6 +367,10 @@ if (typeof document !== "undefined") {
   const statusEl = document.querySelector("#status");
   const exportButton = document.querySelector("#export-vault");
   const importInput = document.querySelector("#import-vault");
+  const currentPassphraseInput = document.querySelector("#current-passphrase");
+  const newPassphraseInput = document.querySelector("#new-passphrase");
+  const confirmNewPassphraseInput = document.querySelector("#confirm-new-passphrase");
+  const changePassphraseButton = document.querySelector("#change-passphrase");
 
   let entries = loadEntries();
   render();
@@ -359,9 +423,15 @@ if (typeof document !== "undefined") {
 
       const meta = document.createElement("p");
       meta.className = "meta";
+      // Titles are encrypted, so the list identifies each note by its
+      // ciphertext fingerprint (first 12 base64 chars + size) and the
+      // date it was sealed — enough to tell notes apart, nothing that
+      // weakens the encryption.
+      const fingerprint = ciphertextFingerprint(entry);
+      const fingerprintText = `ciphertext ${fingerprint.prefix}… · ${fingerprint.bytes} B`;
       meta.textContent = entry.createdAt
-        ? `Sealed ${new Date(entry.createdAt).toLocaleString()}`
-        : "Sealed note";
+        ? `Sealed ${new Date(entry.createdAt).toLocaleString()} · ${fingerprintText}`
+        : `Sealed note · ${fingerprintText}`;
 
       const body = document.createElement("p");
       body.className = "note-body";
@@ -463,6 +533,31 @@ if (typeof document !== "undefined") {
       setStatus(`Import failed: ${error.message}`, true);
     } finally {
       importInput.value = "";
+    }
+  });
+
+  changePassphraseButton.addEventListener("click", async () => {
+    const current = currentPassphraseInput.value;
+    const next = newPassphraseInput.value;
+    const confirm = confirmNewPassphraseInput.value;
+    if (!current || !next) {
+      setStatus("Enter the current passphrase and a new one.", true);
+      return;
+    }
+    if (next !== confirm) {
+      setStatus("The new passphrases do not match.", true);
+      return;
+    }
+    try {
+      entries = await changePassphrase(entries, current, next);
+      persist();
+      render();
+      currentPassphraseInput.value = "";
+      newPassphraseInput.value = "";
+      confirmNewPassphraseInput.value = "";
+      setStatus(`Passphrase changed — ${entries.length} note(s) re-sealed.`);
+    } catch (error) {
+      setStatus(error.message, true);
     }
   });
 }

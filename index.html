@@ -38,6 +38,20 @@
       <ul id="note-list" class="note-list"></ul>
     </section>
 
+    <section class="glass panel" aria-labelledby="passphrase-heading">
+      <h2 id="passphrase-heading">Change passphrase</h2>
+      <p class="hint">Re-seals every note under a new passphrase. Your notes stay in the vault — only the encryption changes. If any note fails to open with the current passphrase, nothing is changed.</p>
+      <label for="current-passphrase">Current passphrase</label>
+      <input id="current-passphrase" type="password" autocomplete="current-password" placeholder="Your current passphrase">
+      <label for="new-passphrase">New passphrase</label>
+      <input id="new-passphrase" type="password" autocomplete="new-password" placeholder="Choose a strong new passphrase">
+      <label for="confirm-new-passphrase">Confirm new passphrase</label>
+      <input id="confirm-new-passphrase" type="password" autocomplete="new-password" placeholder="Repeat the new passphrase">
+      <div class="row">
+        <button id="change-passphrase" type="button">Change passphrase</button>
+      </div>
+    </section>
+
     <footer class="footer">
       <p>Built by Lavish Gangwar (Vempire). Forgotten passphrases cannot be recovered — that is the point.</p>
     </footer>

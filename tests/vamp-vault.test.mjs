@@ -8,6 +8,8 @@ import {
   deserializeVault,
   bytesToBase64,
   base64ToBytes,
+  ciphertextFingerprint,
+  changePassphrase,
 } from "../app.js";
 
 test("encrypt -> decrypt round-trip restores the plaintext", async () => {
@@ -210,4 +212,76 @@ test("deriveKey validates iteration counts", async () => {
   await assert.rejects(() => deriveKey("pw", salt, 2_000_001), TypeError);
   const key = await deriveKey("pw", salt, 100000);
   assert.equal(key.algorithm.name, "AES-GCM");
+});
+
+test("ciphertextFingerprint identifies a note without decrypting it", async () => {
+  const text = "meet me at midnight";
+  const first = await encryptNote(text, "pw");
+  const second = await encryptNote(text, "pw");
+  const fp1 = ciphertextFingerprint(first);
+  const fp2 = ciphertextFingerprint(second);
+  // Same plaintext, different random salt/IV: different fingerprints.
+  assert.notEqual(fp1.prefix, fp2.prefix);
+  // Stable for the same payload, and the size is plaintext + 16-byte tag.
+  assert.deepEqual(ciphertextFingerprint(first), fp1);
+  assert.equal(fp1.prefix.length, 12);
+  assert.equal(fp1.bytes, new TextEncoder().encode(text).length + 16);
+  // Works on a wrapped entry too, and rejects garbage.
+  assert.deepEqual(ciphertextFingerprint({ payload: first }), fp1);
+  assert.throws(() => ciphertextFingerprint({ ciphertext: "AA==" }), TypeError);
+});
+
+test("changePassphrase re-seals notes under the new passphrase", async () => {
+  const entries = [
+    { id: "note-1", createdAt: "2026-11-26T00:00:00.000Z", payload: await encryptNote(JSON.stringify({ title: "One", body: "first" }), "old pw") },
+    { id: "note-2", createdAt: "2026-11-27T00:00:00.000Z", payload: await encryptNote(JSON.stringify({ title: "Two", body: "second" }), "old pw") },
+  ];
+  const changed = await changePassphrase(entries, "old pw", "new pw");
+  assert.equal(changed.length, 2);
+  // Order, ids and dates are preserved; payloads are fresh v2 seals.
+  assert.deepEqual(changed.map((e) => e.id), ["note-1", "note-2"]);
+  assert.deepEqual(changed.map((e) => e.createdAt), ["2026-11-26T00:00:00.000Z", "2026-11-27T00:00:00.000Z"]);
+  for (const entry of changed) {
+    assert.equal(entry.payload.version, 2);
+    assert.equal(entry.payload.iterations, 310000);
+  }
+  assert.equal(await decryptNote(changed[0].payload, "new pw"), JSON.stringify({ title: "One", body: "first" }));
+  assert.equal(await decryptNote(changed[1].payload, "new pw"), JSON.stringify({ title: "Two", body: "second" }));
+  await assert.rejects(() => decryptNote(changed[0].payload, "old pw"), /Decryption failed/);
+  // The original entries are untouched.
+  assert.equal(await decryptNote(entries[0].payload, "old pw"), JSON.stringify({ title: "One", body: "first" }));
+});
+
+test("changePassphrase upgrades a v1 note to v2", async () => {
+  const subtle = globalThis.crypto.subtle;
+  const encoder = new TextEncoder();
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey("legacy pw", salt, 100000);
+  const ciphertext = await subtle.encrypt({ name: "AES-GCM", iv }, key, encoder.encode("sealed before the v2 upgrade"));
+  const legacyPayload = {
+    version: 1, algorithm: "AES-GCM", kdf: "PBKDF2-SHA256", iterations: 100000,
+    salt: bytesToBase64(salt), iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)),
+  };
+  const entries = [{ id: "legacy-1", createdAt: "2026-01-01T00:00:00.000Z", payload: legacyPayload }];
+  const changed = await changePassphrase(entries, "legacy pw", "new pw");
+  assert.equal(changed[0].payload.version, 2);
+  assert.equal(changed[0].id, "legacy-1");
+  assert.equal(changed[0].createdAt, "2026-01-01T00:00:00.000Z");
+  assert.equal(await decryptNote(changed[0].payload, "new pw"), "sealed before the v2 upgrade");
+});
+
+test("changePassphrase fails atomically on a wrong current passphrase", async () => {
+  const entries = [
+    { id: "a", payload: await encryptNote("first", "old pw") },
+    { id: "b", payload: await encryptNote("second", "old pw") },
+  ];
+  await assert.rejects(() => changePassphrase(entries, "wrong pw", "new pw"), /Decryption failed/);
+  // Nothing was re-encrypted: the originals still open with the old passphrase.
+  assert.equal(await decryptNote(entries[0].payload, "old pw"), "first");
+  assert.equal(await decryptNote(entries[1].payload, "old pw"), "second");
+  await assert.rejects(() => changePassphrase(entries, "old pw", "old pw"), /must differ/);
+  await assert.rejects(() => changePassphrase(entries, "", "new pw"), /current passphrase is required/);
+  await assert.rejects(() => changePassphrase(entries, "old pw", ""), /new passphrase is required/);
+  await assert.rejects(() => changePassphrase("not an array", "old pw", "new pw"), /must be an array/);
 });
